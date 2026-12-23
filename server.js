@@ -8,9 +8,7 @@ const app = express();
 const server = http.createServer(app);
 const io = new Server(server, {
   cors: { origin: '*' },
-  maxHttpBufferSize: 70 * 1024 * 1024,
-  pingTimeout: 60000,
-  pingInterval: 25000
+  maxHttpBufferSize: 70 * 1024 * 1024
 });
 
 app.use(express.static('public'));
@@ -37,18 +35,17 @@ function loadData() {
       if (parsed.__users) usersDB = new Map(Object.entries(parsed.__users));
       if (parsed.__private) privateMessages = new Map(Object.entries(parsed.__private));
     }
-  } catch (e) {
-    rooms = { ...defaultRooms };
-  }
+  } catch (e) { rooms = { ...defaultRooms }; }
 }
-
 function saveData() {
   try {
-    const out = { ...rooms, __users: Object.fromEntries(usersDB), __private: Object.fromEntries(privateMessages) };
-    fs.writeFileSync(DATA_FILE, JSON.stringify(out, null, 2));
+    fs.writeFileSync(DATA_FILE, JSON.stringify({
+      ...rooms,
+      __users: Object.fromEntries(usersDB),
+      __private: Object.fromEntries(privateMessages)
+    }, null, 2));
   } catch (e) {}
 }
-
 loadData();
 
 function broadcastOnline(room) {
@@ -77,13 +74,13 @@ io.on('connection', (socket) => {
   socket.on('message', (msg) => {
     if (!socket.room || !socket.username || !msg) return;
     if (msg.type === 'text' && (!msg.text || !msg.text.trim())) return;
-
     const out = {
       id: Date.now() + '-' + Math.random().toString(36).slice(2, 8),
       name: socket.username,
       type: msg.type || 'text',
       text: (msg.text || '').trim().slice(0, 2000),
       data: msg.data || null,
+      replyTo: msg.replyTo || null,
       time: Date.now(),
       reactions: {}
     };
@@ -97,7 +94,6 @@ io.on('connection', (socket) => {
     if (!socket.username || !to || !text) return;
     const key = [socket.username, to].sort().join('|');
     if (!privateMessages.has(key)) privateMessages.set(key, []);
-    const arr = privateMessages.get(key);
     const out = {
       id: Date.now() + '-' + Math.random().toString(36).slice(2, 8),
       name: socket.username,
@@ -105,8 +101,7 @@ io.on('connection', (socket) => {
       text: text.trim().slice(0, 2000),
       time: Date.now()
     };
-    arr.push(out);
-    if (arr.length > 100) arr.shift();
+    privateMessages.get(key).push(out);
     saveData();
     io.to([...onlineUsers.entries()]
       .filter(([_, u]) => u.name === to || u.name === socket.username)
@@ -155,24 +150,19 @@ io.on('connection', (socket) => {
     io.to(socket.room).emit('messageUpdate', msg);
   });
 
-  socket.on('delete', () => { /* удаление отключено */ });
-
+  socket.on('delete', () => {});
   socket.on('setAvatar', ({ name, avatar }) => {
     if (usersDB.has(name)) usersDB.get(name).avatar = avatar;
     else usersDB.set(name, { avatar });
     saveData();
     io.emit('avatarUpdate', { name, avatar });
   });
-
   socket.on('startCall', () => {
-    if (socket.room) {
-      io.to(socket.room).emit('system', `📞 ${socket.username} начал голосовой созвон!`);
-    }
+    if (socket.room) io.to(socket.room).emit('system', `📞 ${socket.username} начал голосовой созвон!`);
   });
 
   socket.on('disconnect', () => {
-    const room = socket.room;
-    const name = socket.username;
+    const room = socket.room, name = socket.username;
     onlineUsers.delete(socket.id);
     if (room && name) {
       socket.to(room).emit('system', `${name} вышел`);
