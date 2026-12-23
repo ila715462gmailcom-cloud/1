@@ -6,8 +6,6 @@ const path = require('path');
 
 const app = express();
 const server = http.createServer(app);
-
-// Лимит 70 МБ на сокет (чтобы 67 МБ файл проходил с запасом)
 const io = new Server(server, {
   cors: { origin: '*' },
   maxHttpBufferSize: 70 * 1024 * 1024,
@@ -18,76 +16,59 @@ const io = new Server(server, {
 app.use(express.static('public'));
 
 const DATA_FILE = path.join(__dirname, 'messages.json');
-const MAX_FILE_SIZE = 67 * 1024 * 1024; // 67 МБ
 const MAX_HISTORY = 60;
+const CLASS_PASSWORD = '4D2026';
 
-const defaultRooms = {
-  'Общий': [],
-  'Домашка': [],
-  'Флуд': []
-};
-
+const defaultRooms = { 'Общий': [], 'Домашка': [], 'Флуд': [] };
 let rooms = { ...defaultRooms };
 let onlineUsers = new Map();
+let usersDB = new Map();
+let privateMessages = new Map();
 
-function loadRooms() {
+function loadData() {
   try {
     if (fs.existsSync(DATA_FILE)) {
-      const raw = fs.readFileSync(DATA_FILE, 'utf8');
-      const parsed = JSON.parse(raw);
-      for (const key of Object.keys(parsed)) {
-        if (!rooms[key]) rooms[key] = [];
-        rooms[key] = parsed[key];
+      const parsed = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
+      for (const k of Object.keys(parsed)) {
+        if (k.startsWith('__')) continue;
+        if (!rooms[k]) rooms[k] = [];
+        rooms[k] = parsed[k];
       }
-    } else {
-      fs.writeFileSync(DATA_FILE, JSON.stringify(rooms, null, 2));
+      if (parsed.__users) usersDB = new Map(Object.entries(parsed.__users));
+      if (parsed.__private) privateMessages = new Map(Object.entries(parsed.__private));
     }
   } catch (e) {
-    console.error('Ошибка чтения messages.json:', e.message);
     rooms = { ...defaultRooms };
-    fs.writeFileSync(DATA_FILE, JSON.stringify(rooms, null, 2));
   }
 }
 
-function saveRooms() {
+function saveData() {
   try {
-    fs.writeFileSync(DATA_FILE, JSON.stringify(rooms, null, 2));
-  } catch (e) {
-    console.error('Ошибка записи messages.json:', e.message);
-  }
+    const out = { ...rooms, __users: Object.fromEntries(usersDB), __private: Object.fromEntries(privateMessages) };
+    fs.writeFileSync(DATA_FILE, JSON.stringify(out, null, 2));
+  } catch (e) {}
 }
 
-loadRooms();
+loadData();
 
 function broadcastOnline(room) {
   const names = [];
-  onlineUsers.forEach((u) => {
-    if (u.room === room) names.push(u.name);
-  });
+  onlineUsers.forEach(u => { if (u.room === room) names.push(u.name); });
   io.to(room).emit('online', [...new Set(names)]);
 }
 
-function checkDataSize(data) {
-  if (!data) return true;
-  return Buffer.byteLength(data, 'utf8') <= MAX_FILE_SIZE * 1.4;
-}
-
 io.on('connection', (socket) => {
-  socket.on('join', ({ name, room }) => {
+  socket.on('join', ({ name, room, password }) => {
     if (!name || !room) return;
-    if (!rooms[room]) rooms[room] = [];
-
-    if (socket.username && socket.room) {
-      socket.leave(socket.room);
-      onlineUsers.delete(socket.id);
-      broadcastOnline(socket.room);
+    if (password !== CLASS_PASSWORD) {
+      socket.emit('authError', 'Неверный пароль класса');
+      return;
     }
-
+    if (!rooms[room]) rooms[room] = [];
     socket.username = name;
     socket.room = room;
     onlineUsers.set(socket.id, { name, room });
     socket.join(room);
-
     socket.emit('history', rooms[room].slice(-MAX_HISTORY));
     socket.to(room).emit('system', `${name} зашёл в чат`);
     broadcastOnline(room);
@@ -97,42 +78,54 @@ io.on('connection', (socket) => {
     if (!socket.room || !socket.username || !msg) return;
     if (msg.type === 'text' && (!msg.text || !msg.text.trim())) return;
 
-    if (msg.type === 'image' || msg.type === 'audio' || msg.type === 'circle') {
-      if (!msg.data || !checkDataSize(msg.data)) {
-        socket.emit('errorMsg', 'Файл слишком большой (макс. 67 МБ)');
-        return;
-      }
-    }
-
     const out = {
       id: Date.now() + '-' + Math.random().toString(36).slice(2, 8),
       name: socket.username,
       type: msg.type || 'text',
       text: (msg.text || '').trim().slice(0, 2000),
       data: msg.data || null,
-      duration: msg.duration || null,
       time: Date.now(),
       reactions: {}
     };
-
     rooms[socket.room].push(out);
-    if (rooms[socket.room].length > MAX_HISTORY) {
-      rooms[socket.room].shift();
-    }
-    saveRooms();
+    if (rooms[socket.room].length > MAX_HISTORY) rooms[socket.room].shift();
+    saveData();
     io.to(socket.room).emit('message', out);
   });
 
+  socket.on('privateMessage', ({ to, text }) => {
+    if (!socket.username || !to || !text) return;
+    const key = [socket.username, to].sort().join('|');
+    if (!privateMessages.has(key)) privateMessages.set(key, []);
+    const arr = privateMessages.get(key);
+    const out = {
+      id: Date.now() + '-' + Math.random().toString(36).slice(2, 8),
+      name: socket.username,
+      to,
+      text: text.trim().slice(0, 2000),
+      time: Date.now()
+    };
+    arr.push(out);
+    if (arr.length > 100) arr.shift();
+    saveData();
+    io.to([...onlineUsers.entries()]
+      .filter(([_, u]) => u.name === to || u.name === socket.username)
+      .map(([id]) => id))
+      .emit('privateMessage', out);
+  });
+
+  socket.on('getPrivateHistory', ({ with: other }) => {
+    const key = [socket.username, other].sort().join('|');
+    socket.emit('privateHistory', { with: other, messages: (privateMessages.get(key) || []).slice(-100) });
+  });
+
   socket.on('typing', (isTyping) => {
-    if (socket.room && socket.username) {
-      socket.to(socket.room).emit('typing', { name: socket.username, isTyping });
-    }
+    if (socket.room && socket.username) socket.to(socket.room).emit('typing', { name: socket.username, isTyping });
   });
 
   socket.on('switchRoom', (room) => {
     if (!room) return;
     if (!rooms[room]) rooms[room] = [];
-
     const old = socket.room;
     if (old) {
       socket.leave(old);
@@ -140,11 +133,9 @@ io.on('connection', (socket) => {
       onlineUsers.delete(socket.id);
       broadcastOnline(old);
     }
-
     socket.room = room;
     onlineUsers.set(socket.id, { name: socket.username, room });
     socket.join(room);
-
     socket.emit('history', rooms[room].slice(-MAX_HISTORY));
     socket.to(room).emit('system', `${socket.username} зашёл в чат`);
     broadcastOnline(room);
@@ -152,7 +143,7 @@ io.on('connection', (socket) => {
 
   socket.on('react', ({ msgId, emoji }) => {
     if (!socket.room) return;
-    const msg = rooms[socket.room].find((m) => m.id === msgId);
+    const msg = rooms[socket.room].find(m => m.id === msgId);
     if (!msg) return;
     if (!msg.reactions) msg.reactions = {};
     if (!msg.reactions[emoji]) msg.reactions[emoji] = [];
@@ -160,18 +151,23 @@ io.on('connection', (socket) => {
     if (idx >= 0) msg.reactions[emoji].splice(idx, 1);
     else msg.reactions[emoji].push(socket.username);
     if (msg.reactions[emoji].length === 0) delete msg.reactions[emoji];
-    saveRooms();
+    saveData();
     io.to(socket.room).emit('messageUpdate', msg);
   });
 
-  socket.on('delete', (msgId) => {
-    if (!socket.room) return;
-    const idx = rooms[socket.room].findIndex((m) => m.id === msgId);
-    if (idx === -1) return;
-    if (rooms[socket.room][idx].name !== socket.username) return;
-    rooms[socket.room].splice(idx, 1);
-    saveRooms();
-    io.to(socket.room).emit('messageDelete', msgId);
+  socket.on('delete', () => { /* удаление отключено */ });
+
+  socket.on('setAvatar', ({ name, avatar }) => {
+    if (usersDB.has(name)) usersDB.get(name).avatar = avatar;
+    else usersDB.set(name, { avatar });
+    saveData();
+    io.emit('avatarUpdate', { name, avatar });
+  });
+
+  socket.on('startCall', () => {
+    if (socket.room) {
+      io.to(socket.room).emit('system', `📞 ${socket.username} начал голосовой созвон!`);
+    }
   });
 
   socket.on('disconnect', () => {
@@ -186,12 +182,4 @@ io.on('connection', (socket) => {
 });
 
 const PORT = process.env.PORT || 3001;
-server.listen(PORT, () => {
-  console.log('');
-  console.log('========================================');
-  console.log('  ЧАТ КЛАССА 2.2 BETA ЗАПУЩЕН');
-  console.log('  Лимит файлов: 67 МБ');
-  console.log('  Открой в браузере: http://localhost:' + PORT);
-  console.log('========================================');
-  console.log('');
-});
+server.listen(PORT, () => console.log('Чат 3.0 запущен на порту ' + PORT));
