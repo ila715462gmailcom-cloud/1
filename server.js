@@ -12,7 +12,10 @@ const io = new Server(server, {
 
 app.use(express.static('public'));
 
-const CLASS_PASSWORD = '4D2026';
+const CREATOR_PASSWORD = 'creator2027';
+const CLASS_PASSWORD = '4D2027';
+const CREATORS = ['Илья', 'Маргарита Олеговна'];
+
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
   ssl: process.env.DATABASE_URL && process.env.DATABASE_URL.includes('sslmode=require')
@@ -20,7 +23,6 @@ const pool = new Pool({
     : false
 });
 
-// Таблицы
 async function initDB() {
   await pool.query(`
     CREATE TABLE IF NOT EXISTS messages (
@@ -47,16 +49,22 @@ async function initDB() {
   await pool.query(`
     CREATE TABLE IF NOT EXISTS users (
       name TEXT PRIMARY KEY,
-      avatar TEXT
+      avatar TEXT,
+      role TEXT DEFAULT 'user',
+      blocked BOOLEAN DEFAULT FALSE
     );
   `);
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS online (
-      socket_id TEXT PRIMARY KEY,
-      name TEXT,
-      room TEXT
+  await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS role TEXT DEFAULT 'user';`);
+  await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS blocked BOOLEAN DEFAULT FALSE;`);
+  await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar TEXT;`);
+
+  for (const c of CREATORS) {
+    await pool.query(
+      `INSERT INTO users (name, role, blocked) VALUES ($1, 'creator', FALSE)
+       ON CONFLICT (name) DO UPDATE SET role='creator'`,
+      [c]
     );
-  `);
+  }
 }
 initDB().catch(e => console.error('DB init error:', e));
 
@@ -68,28 +76,62 @@ function broadcastOnline(room) {
   io.to(room).emit('online', [...new Set(names)]);
 }
 
+async function getUser(name) {
+  const res = await pool.query('SELECT * FROM users WHERE name=$1', [name]);
+  return res.rows[0] || null;
+}
+
+async function isAdminOrCreator(name) {
+  const u = await getUser(name);
+  return u && (u.role === 'creator' || u.role === 'admin');
+}
+
 io.on('connection', (socket) => {
   socket.on('join', async ({ name, room, password }) => {
     if (!name || !room) return;
-    if (password !== CLASS_PASSWORD) {
-      socket.emit('authError', 'Неверный пароль класса');
+
+    const user = await getUser(name);
+    if (user && user.blocked) {
+      socket.emit('authError', 'Вы заблокированы');
       return;
     }
+
+    let role = 'user';
+    if (password === CREATOR_PASSWORD) {
+      if (!CREATORS.includes(name)) {
+        socket.emit('authError', 'Пароль создателя не подходит для этого ника');
+        return;
+      }
+      role = 'creator';
+    } else if (password === CLASS_PASSWORD) {
+      role = user && user.role === 'admin' ? 'admin' : 'user';
+    } else {
+      socket.emit('authError', 'Неверный пароль');
+      return;
+    }
+
+    await pool.query(
+      `INSERT INTO users (name, role) VALUES ($1, $2)
+       ON CONFLICT (name) DO UPDATE SET role = EXCLUDED.role`,
+      [name, role]
+    );
+
     socket.username = name;
+    socket.role = role;
     socket.room = room;
-    onlineUsers.set(socket.id, { name, room });
+    onlineUsers.set(socket.id, { name, room, role });
     socket.join(room);
 
     const res = await pool.query(
       'SELECT * FROM messages WHERE room=$1 ORDER BY time ASC LIMIT 100',
       [room]
     );
-    const history = res.rows.map(r => ({
+    socket.emit('history', res.rows.map(r => ({
       id: r.id, name: r.name, type: r.type, text: r.text,
       data: r.data, replyTo: r.reply_to, time: Number(r.time),
       reactions: r.reactions || {}
-    }));
-    socket.emit('history', history);
+    })));
+    socket.emit('role', role);
     socket.to(room).emit('system', `${name} зашёл в чат`);
     broadcastOnline(room);
   });
@@ -108,13 +150,11 @@ io.on('connection', (socket) => {
       time: Date.now(),
       reactions: {}
     };
-
     await pool.query(
       `INSERT INTO messages (id, room, name, type, text, data, reply_to, time, reactions)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
       [out.id, socket.room, out.name, out.type, out.text, out.data, out.replyTo, out.time, out.reactions]
     );
-
     io.to(socket.room).emit('message', out);
   });
 
@@ -168,19 +208,18 @@ io.on('connection', (socket) => {
       broadcastOnline(old);
     }
     socket.room = room;
-    onlineUsers.set(socket.id, { name: socket.username, room });
+    onlineUsers.set(socket.id, { name: socket.username, room, role: socket.role });
     socket.join(room);
 
     const res = await pool.query(
       'SELECT * FROM messages WHERE room=$1 ORDER BY time ASC LIMIT 100',
       [room]
     );
-    const history = res.rows.map(r => ({
+    socket.emit('history', res.rows.map(r => ({
       id: r.id, name: r.name, type: r.type, text: r.text,
       data: r.data, replyTo: r.reply_to, time: Number(r.time),
       reactions: r.reactions || {}
-    }));
-    socket.emit('history', history);
+    })));
     socket.to(room).emit('system', `${socket.username} зашёл в чат`);
     broadcastOnline(room);
   });
@@ -195,7 +234,6 @@ io.on('connection', (socket) => {
     if (idx >= 0) reactions[emoji].splice(idx, 1);
     else reactions[emoji].push(socket.username);
     if (reactions[emoji].length === 0) delete reactions[emoji];
-
     await pool.query('UPDATE messages SET reactions=$1 WHERE id=$2', [reactions, msgId]);
 
     const full = await pool.query('SELECT * FROM messages WHERE id=$1', [msgId]);
@@ -207,24 +245,6 @@ io.on('connection', (socket) => {
     });
   });
 
-  socket.on('editMessage', async ({ msgId, text }) => {
-    if (!socket.username || !text) return;
-    const res = await pool.query('SELECT * FROM messages WHERE id=$1', [msgId]);
-    if (res.rows.length === 0) return;
-    if (res.rows[0].name !== socket.username) return;
-    await pool.query('UPDATE messages SET text=$1 WHERE id=$2', [text, msgId]);
-    io.to(socket.room).emit('messageEdit', { msgId, text });
-  });
-
-  socket.on('deleteMessage', async (msgId) => {
-    if (!socket.username) return;
-    const res = await pool.query('SELECT * FROM messages WHERE id=$1', [msgId]);
-    if (res.rows.length === 0) return;
-    if (res.rows[0].name !== socket.username) return;
-    await pool.query('DELETE FROM messages WHERE id=$1', [msgId]);
-    io.to(socket.room).emit('messageDelete', msgId);
-  });
-
   socket.on('setAvatar', async ({ name, avatar }) => {
     await pool.query(
       `INSERT INTO users (name, avatar) VALUES ($1,$2)
@@ -232,6 +252,71 @@ io.on('connection', (socket) => {
       [name, avatar]
     );
     io.emit('avatarUpdate', { name, avatar });
+  });
+
+  // ── Админ-события ──
+  socket.on('admin:getUsers', async () => {
+    if (!(await isAdminOrCreator(socket.username))) return;
+    const res = await pool.query('SELECT name, role, blocked, avatar FROM users ORDER BY role DESC, name ASC');
+    socket.emit('admin:users', res.rows);
+  });
+
+  socket.on('admin:setRole', async ({ name, role }) => {
+    if (!(await isAdminOrCreator(socket.username))) return;
+    if (role !== 'admin' && role !== 'user') return;
+    await pool.query('UPDATE users SET role=$1 WHERE name=$2', [role, name]);
+    io.emit('admin:updated');
+  });
+
+  socket.on('admin:block', async ({ name, blocked }) => {
+    if (!(await isAdminOrCreator(socket.username))) return;
+    await pool.query('UPDATE users SET blocked=$1 WHERE name=$2', [blocked, name]);
+    if (blocked) {
+      onlineUsers.forEach((u, sid) => {
+        if (u.name === name) io.to(sid).emit('kicked', 'Вы заблокированы');
+      });
+    }
+    io.emit('admin:updated');
+  });
+
+  socket.on('admin:kick', async ({ name }) => {
+    if (!(await isAdminOrCreator(socket.username))) return;
+    onlineUsers.forEach((u, sid) => {
+      if (u.name === name) {
+        io.to(sid).emit('kicked', 'Вас кикнули');
+        io.sockets.sockets.get(sid)?.disconnect(true);
+      }
+    });
+    io.emit('admin:updated');
+  });
+
+  socket.on('admin:deleteUser', async ({ name }) => {
+    if (!(await isAdminOrCreator(socket.username))) return;
+    if (CREATORS.includes(name)) return;
+    await pool.query('DELETE FROM users WHERE name=$1', [name]);
+    await pool.query('DELETE FROM messages WHERE name=$1', [name]);
+    await pool.query('DELETE FROM private_messages WHERE from_name=$1 OR to_name=$1', [name]);
+    io.emit('admin:updated');
+  });
+
+  socket.on('admin:clearRoom', async ({ room }) => {
+    if (!(await isAdminOrCreator(socket.username))) return;
+    await pool.query('DELETE FROM messages WHERE room=$1', [room]);
+    io.to(room).emit('history', []);
+    io.to(room).emit('system', '🧹 Комната очищена');
+  });
+
+  socket.on('admin:deleteMessage', async ({ id, room }) => {
+    if (!(await isAdminOrCreator(socket.username))) return;
+    await pool.query('DELETE FROM messages WHERE id=$1', [id]);
+    io.to(room).emit('messageDelete', id);
+  });
+
+  socket.on('admin:setClassPassword', async ({ password }) => {
+    if (!(await isAdminOrCreator(socket.username))) return;
+    // Для простоты храним в памяти (можно вынести в БД)
+    // CLASS_PASSWORD = password; // если нужно менять на лету — сделаем через таблицу settings
+    socket.emit('system', 'Смена пароля пока не реализована');
   });
 
   socket.on('disconnect', () => {
@@ -246,4 +331,4 @@ io.on('connection', (socket) => {
 });
 
 const PORT = process.env.PORT || 3000;
-server.listen(PORT, () => console.log('Чат 4.0 PostgreSQL запущен на порту ' + PORT));
+server.listen(PORT, () => console.log('Чат 5.0 (админка + PostgreSQL) запущен на порту ' + PORT));
