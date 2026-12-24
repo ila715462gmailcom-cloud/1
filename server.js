@@ -1,66 +1,66 @@
 const express = require('express');
 const http = require('http');
 const { Server } = require('socket.io');
-const fs = require('fs');
-const path = require('path');
+const { Pool } = require('pg');
 
 const app = express();
 const server = http.createServer(app);
 const io = new Server(server, {
   cors: { origin: '*' },
-  maxHttpBufferSize: 70 * 1024 * 1024,
-  pingTimeout: 60000,
-  pingInterval: 25000
+  maxHttpBufferSize: 70 * 1024 * 1024
 });
 
 app.use(express.static('public'));
 
-const DATA_FILE = path.join(__dirname, 'messages.json');
-const MAX_HISTORY = 100;
 const CLASS_PASSWORD = '4D2026';
+const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  ssl: process.env.DATABASE_URL && process.env.DATABASE_URL.includes('sslmode=require')
+    ? { rejectUnauthorized: false }
+    : false
+});
 
-const defaultRooms = { 'Общий': [], 'Домашка': [], 'Флуд': [] };
-let rooms = { ...defaultRooms };
+// Таблицы
+async function initDB() {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS messages (
+      id TEXT PRIMARY KEY,
+      room TEXT NOT NULL,
+      name TEXT NOT NULL,
+      type TEXT DEFAULT 'text',
+      text TEXT,
+      data TEXT,
+      reply_to TEXT,
+      time BIGINT,
+      reactions JSONB DEFAULT '{}'::jsonb
+    );
+  `);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS private_messages (
+      id TEXT PRIMARY KEY,
+      from_name TEXT NOT NULL,
+      to_name TEXT NOT NULL,
+      text TEXT,
+      time BIGINT
+    );
+  `);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS users (
+      name TEXT PRIMARY KEY,
+      avatar TEXT
+    );
+  `);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS online (
+      socket_id TEXT PRIMARY KEY,
+      name TEXT,
+      room TEXT
+    );
+  `);
+}
+initDB().catch(e => console.error('DB init error:', e));
+
 let onlineUsers = new Map();
-let usersDB = new Map();
-let privateMessages = new Map();
-
-function loadData() {
-  try {
-    if (fs.existsSync(DATA_FILE)) {
-      const raw = fs.readFileSync(DATA_FILE, 'utf8');
-      const parsed = JSON.parse(raw);
-      for (const k of Object.keys(parsed)) {
-        if (k === '__users' || k === '__private') continue;
-        if (!rooms[k]) rooms[k] = [];
-        rooms[k] = parsed[k] || [];
-      }
-      if (parsed.__users) usersDB = new Map(Object.entries(parsed.__users));
-      if (parsed.__private) privateMessages = new Map(Object.entries(parsed.__private));
-      console.log('Данные загружены');
-    } else {
-      saveData();
-    }
-  } catch (e) {
-    console.error('Ошибка чтения:', e.message);
-    rooms = { ...defaultRooms };
-  }
-}
-
-function saveData() {
-  try {
-    const out = {
-      ...rooms,
-      __users: Object.fromEntries(usersDB),
-      __private: Object.fromEntries(privateMessages)
-    };
-    fs.writeFileSync(DATA_FILE, JSON.stringify(out, null, 2));
-  } catch (e) {
-    console.error('Ошибка записи:', e.message);
-  }
-}
-
-loadData();
 
 function broadcastOnline(room) {
   const names = [];
@@ -69,23 +69,32 @@ function broadcastOnline(room) {
 }
 
 io.on('connection', (socket) => {
-  socket.on('join', ({ name, room, password }) => {
+  socket.on('join', async ({ name, room, password }) => {
     if (!name || !room) return;
     if (password !== CLASS_PASSWORD) {
       socket.emit('authError', 'Неверный пароль класса');
       return;
     }
-    if (!rooms[room]) rooms[room] = [];
     socket.username = name;
     socket.room = room;
     onlineUsers.set(socket.id, { name, room });
     socket.join(room);
-    socket.emit('history', rooms[room].slice(-MAX_HISTORY));
+
+    const res = await pool.query(
+      'SELECT * FROM messages WHERE room=$1 ORDER BY time ASC LIMIT 100',
+      [room]
+    );
+    const history = res.rows.map(r => ({
+      id: r.id, name: r.name, type: r.type, text: r.text,
+      data: r.data, replyTo: r.reply_to, time: Number(r.time),
+      reactions: r.reactions || {}
+    }));
+    socket.emit('history', history);
     socket.to(room).emit('system', `${name} зашёл в чат`);
     broadcastOnline(room);
   });
 
-  socket.on('message', (msg) => {
+  socket.on('message', async (msg) => {
     if (!socket.room || !socket.username || !msg) return;
     if (msg.type === 'text' && (!msg.text || !msg.text.trim())) return;
 
@@ -99,38 +108,47 @@ io.on('connection', (socket) => {
       time: Date.now(),
       reactions: {}
     };
-    rooms[socket.room].push(out);
-    if (rooms[socket.room].length > MAX_HISTORY) rooms[socket.room].shift();
-    saveData();
+
+    await pool.query(
+      `INSERT INTO messages (id, room, name, type, text, data, reply_to, time, reactions)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+      [out.id, socket.room, out.name, out.type, out.text, out.data, out.replyTo, out.time, out.reactions]
+    );
+
     io.to(socket.room).emit('message', out);
   });
 
-  socket.on('privateMessage', ({ to, text }) => {
+  socket.on('privateMessage', async ({ to, text }) => {
     if (!socket.username || !to || !text) return;
-    const key = [socket.username, to].sort().join('|');
-    if (!privateMessages.has(key)) privateMessages.set(key, []);
-    const arr = privateMessages.get(key);
     const out = {
       id: Date.now() + '-' + Math.random().toString(36).slice(2, 8),
-      name: socket.username,
-      to,
+      name: socket.username, to,
       text: text.trim().slice(0, 2000),
       time: Date.now()
     };
-    arr.push(out);
-    if (arr.length > 100) arr.shift();
-    saveData();
+    await pool.query(
+      `INSERT INTO private_messages (id, from_name, to_name, text, time)
+       VALUES ($1,$2,$3,$4,$5)`,
+      [out.id, out.name, out.to, out.text, out.time]
+    );
     io.to([...onlineUsers.entries()]
       .filter(([_, u]) => u.name === to || u.name === socket.username)
       .map(([id]) => id))
       .emit('privateMessage', out);
   });
 
-  socket.on('getPrivateHistory', ({ with: other }) => {
-    const key = [socket.username, other].sort().join('|');
+  socket.on('getPrivateHistory', async ({ with: other }) => {
+    const res = await pool.query(
+      `SELECT * FROM private_messages
+       WHERE (from_name=$1 AND to_name=$2) OR (from_name=$2 AND to_name=$1)
+       ORDER BY time ASC LIMIT 100`,
+      [socket.username, other]
+    );
     socket.emit('privateHistory', {
       with: other,
-      messages: (privateMessages.get(key) || []).slice(-100)
+      messages: res.rows.map(r => ({
+        id: r.id, name: r.from_name, text: r.text, time: Number(r.time)
+      }))
     });
   });
 
@@ -140,9 +158,8 @@ io.on('connection', (socket) => {
     }
   });
 
-  socket.on('switchRoom', (room) => {
+  socket.on('switchRoom', async (room) => {
     if (!room) return;
-    if (!rooms[room]) rooms[room] = [];
     const old = socket.room;
     if (old) {
       socket.leave(old);
@@ -153,37 +170,68 @@ io.on('connection', (socket) => {
     socket.room = room;
     onlineUsers.set(socket.id, { name: socket.username, room });
     socket.join(room);
-    socket.emit('history', rooms[room].slice(-MAX_HISTORY));
+
+    const res = await pool.query(
+      'SELECT * FROM messages WHERE room=$1 ORDER BY time ASC LIMIT 100',
+      [room]
+    );
+    const history = res.rows.map(r => ({
+      id: r.id, name: r.name, type: r.type, text: r.text,
+      data: r.data, replyTo: r.reply_to, time: Number(r.time),
+      reactions: r.reactions || {}
+    }));
+    socket.emit('history', history);
     socket.to(room).emit('system', `${socket.username} зашёл в чат`);
     broadcastOnline(room);
   });
 
-  socket.on('react', ({ msgId, emoji }) => {
+  socket.on('react', async ({ msgId, emoji }) => {
     if (!socket.room) return;
-    const msg = rooms[socket.room].find(m => m.id === msgId);
-    if (!msg) return;
-    if (!msg.reactions) msg.reactions = {};
-    if (!msg.reactions[emoji]) msg.reactions[emoji] = [];
-    const idx = msg.reactions[emoji].indexOf(socket.username);
-    if (idx >= 0) msg.reactions[emoji].splice(idx, 1);
-    else msg.reactions[emoji].push(socket.username);
-    if (msg.reactions[emoji].length === 0) delete msg.reactions[emoji];
-    saveData();
-    io.to(socket.room).emit('messageUpdate', msg);
+    const res = await pool.query('SELECT reactions FROM messages WHERE id=$1', [msgId]);
+    if (res.rows.length === 0) return;
+    const reactions = res.rows[0].reactions || {};
+    if (!reactions[emoji]) reactions[emoji] = [];
+    const idx = reactions[emoji].indexOf(socket.username);
+    if (idx >= 0) reactions[emoji].splice(idx, 1);
+    else reactions[emoji].push(socket.username);
+    if (reactions[emoji].length === 0) delete reactions[emoji];
+
+    await pool.query('UPDATE messages SET reactions=$1 WHERE id=$2', [reactions, msgId]);
+
+    const full = await pool.query('SELECT * FROM messages WHERE id=$1', [msgId]);
+    const r = full.rows[0];
+    io.to(socket.room).emit('messageUpdate', {
+      id: r.id, name: r.name, type: r.type, text: r.text,
+      data: r.data, replyTo: r.reply_to, time: Number(r.time),
+      reactions: r.reactions || {}
+    });
   });
 
-  socket.on('delete', () => {});
-  socket.on('setAvatar', ({ name, avatar }) => {
-    if (usersDB.has(name)) usersDB.get(name).avatar = avatar;
-    else usersDB.set(name, { avatar });
-    saveData();
+  socket.on('editMessage', async ({ msgId, text }) => {
+    if (!socket.username || !text) return;
+    const res = await pool.query('SELECT * FROM messages WHERE id=$1', [msgId]);
+    if (res.rows.length === 0) return;
+    if (res.rows[0].name !== socket.username) return;
+    await pool.query('UPDATE messages SET text=$1 WHERE id=$2', [text, msgId]);
+    io.to(socket.room).emit('messageEdit', { msgId, text });
+  });
+
+  socket.on('deleteMessage', async (msgId) => {
+    if (!socket.username) return;
+    const res = await pool.query('SELECT * FROM messages WHERE id=$1', [msgId]);
+    if (res.rows.length === 0) return;
+    if (res.rows[0].name !== socket.username) return;
+    await pool.query('DELETE FROM messages WHERE id=$1', [msgId]);
+    io.to(socket.room).emit('messageDelete', msgId);
+  });
+
+  socket.on('setAvatar', async ({ name, avatar }) => {
+    await pool.query(
+      `INSERT INTO users (name, avatar) VALUES ($1,$2)
+       ON CONFLICT (name) DO UPDATE SET avatar=$2`,
+      [name, avatar]
+    );
     io.emit('avatarUpdate', { name, avatar });
-  });
-
-  socket.on('startCall', () => {
-    if (socket.room) {
-      io.to(socket.room).emit('system', `📞 ${socket.username} начал голосовой созвон!`);
-    }
   });
 
   socket.on('disconnect', () => {
@@ -197,7 +245,5 @@ io.on('connection', (socket) => {
   });
 });
 
-const PORT = process.env.PORT || 3001;
-server.listen(PORT, () => {
-  console.log('ЧАТ 3.0 ЗАПУЩЕН НА ПОРТУ ' + PORT);
-});
+const PORT = process.env.PORT || 3000;
+server.listen(PORT, () => console.log('Чат 4.0 PostgreSQL запущен на порту ' + PORT));
