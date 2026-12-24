@@ -8,13 +8,15 @@ const app = express();
 const server = http.createServer(app);
 const io = new Server(server, {
   cors: { origin: '*' },
-  maxHttpBufferSize: 70 * 1024 * 1024
+  maxHttpBufferSize: 70 * 1024 * 1024,
+  pingTimeout: 60000,
+  pingInterval: 25000
 });
 
 app.use(express.static('public'));
 
 const DATA_FILE = path.join(__dirname, 'messages.json');
-const MAX_HISTORY = 60;
+const MAX_HISTORY = 100;
 const CLASS_PASSWORD = '4D2026';
 
 const defaultRooms = { 'Общий': [], 'Домашка': [], 'Флуд': [] };
@@ -26,26 +28,38 @@ let privateMessages = new Map();
 function loadData() {
   try {
     if (fs.existsSync(DATA_FILE)) {
-      const parsed = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
+      const raw = fs.readFileSync(DATA_FILE, 'utf8');
+      const parsed = JSON.parse(raw);
       for (const k of Object.keys(parsed)) {
-        if (k.startsWith('__')) continue;
+        if (k === '__users' || k === '__private') continue;
         if (!rooms[k]) rooms[k] = [];
-        rooms[k] = parsed[k];
+        rooms[k] = parsed[k] || [];
       }
       if (parsed.__users) usersDB = new Map(Object.entries(parsed.__users));
       if (parsed.__private) privateMessages = new Map(Object.entries(parsed.__private));
+      console.log('Данные загружены');
+    } else {
+      saveData();
     }
-  } catch (e) { rooms = { ...defaultRooms }; }
+  } catch (e) {
+    console.error('Ошибка чтения:', e.message);
+    rooms = { ...defaultRooms };
+  }
 }
+
 function saveData() {
   try {
-    fs.writeFileSync(DATA_FILE, JSON.stringify({
+    const out = {
       ...rooms,
       __users: Object.fromEntries(usersDB),
       __private: Object.fromEntries(privateMessages)
-    }, null, 2));
-  } catch (e) {}
+    };
+    fs.writeFileSync(DATA_FILE, JSON.stringify(out, null, 2));
+  } catch (e) {
+    console.error('Ошибка записи:', e.message);
+  }
 }
+
 loadData();
 
 function broadcastOnline(room) {
@@ -74,6 +88,7 @@ io.on('connection', (socket) => {
   socket.on('message', (msg) => {
     if (!socket.room || !socket.username || !msg) return;
     if (msg.type === 'text' && (!msg.text || !msg.text.trim())) return;
+
     const out = {
       id: Date.now() + '-' + Math.random().toString(36).slice(2, 8),
       name: socket.username,
@@ -94,6 +109,7 @@ io.on('connection', (socket) => {
     if (!socket.username || !to || !text) return;
     const key = [socket.username, to].sort().join('|');
     if (!privateMessages.has(key)) privateMessages.set(key, []);
+    const arr = privateMessages.get(key);
     const out = {
       id: Date.now() + '-' + Math.random().toString(36).slice(2, 8),
       name: socket.username,
@@ -101,7 +117,8 @@ io.on('connection', (socket) => {
       text: text.trim().slice(0, 2000),
       time: Date.now()
     };
-    privateMessages.get(key).push(out);
+    arr.push(out);
+    if (arr.length > 100) arr.shift();
     saveData();
     io.to([...onlineUsers.entries()]
       .filter(([_, u]) => u.name === to || u.name === socket.username)
@@ -111,11 +128,16 @@ io.on('connection', (socket) => {
 
   socket.on('getPrivateHistory', ({ with: other }) => {
     const key = [socket.username, other].sort().join('|');
-    socket.emit('privateHistory', { with: other, messages: (privateMessages.get(key) || []).slice(-100) });
+    socket.emit('privateHistory', {
+      with: other,
+      messages: (privateMessages.get(key) || []).slice(-100)
+    });
   });
 
   socket.on('typing', (isTyping) => {
-    if (socket.room && socket.username) socket.to(socket.room).emit('typing', { name: socket.username, isTyping });
+    if (socket.room && socket.username) {
+      socket.to(socket.room).emit('typing', { name: socket.username, isTyping });
+    }
   });
 
   socket.on('switchRoom', (room) => {
@@ -157,12 +179,16 @@ io.on('connection', (socket) => {
     saveData();
     io.emit('avatarUpdate', { name, avatar });
   });
+
   socket.on('startCall', () => {
-    if (socket.room) io.to(socket.room).emit('system', `📞 ${socket.username} начал голосовой созвон!`);
+    if (socket.room) {
+      io.to(socket.room).emit('system', `📞 ${socket.username} начал голосовой созвон!`);
+    }
   });
 
   socket.on('disconnect', () => {
-    const room = socket.room, name = socket.username;
+    const room = socket.room;
+    const name = socket.username;
     onlineUsers.delete(socket.id);
     if (room && name) {
       socket.to(room).emit('system', `${name} вышел`);
@@ -172,4 +198,6 @@ io.on('connection', (socket) => {
 });
 
 const PORT = process.env.PORT || 3001;
-server.listen(PORT, () => console.log('Чат 3.0 запущен на порту ' + PORT));
+server.listen(PORT, () => {
+  console.log('ЧАТ 3.0 ЗАПУЩЕН НА ПОРТУ ' + PORT);
+});
